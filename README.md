@@ -1,9 +1,11 @@
 # DailyPublisher
 
 A single-user, local LinkedIn publishing workflow. A daily draft is generated
-with your local OmniRoute endpoint, paired with an Unsplash image, and emailed
-to you for approval. The worker publishes only after a valid `APPROVE <token>`
-reply. No reply or a `REJECT <token>` reply means the post is not published.
+after you choose a category by email. The post is generated with the prompts
+in `app/prompts.py`, formatted by `app/linkedin_format.py`, paired with an
+optional Unsplash image, and emailed to you for approval. If the generator
+returns no image query, the post is text-only. The worker publishes only after
+an `Approval : 1` reply. Category selection alone never publishes.
 
 The email uses an email-safe approximation of a LinkedIn post card. LinkedIn
 controls the final rendering in its feed, so the preview cannot guarantee an
@@ -13,14 +15,16 @@ exact match.
 
 ```text
 Windows sign-in
-  └─ Docker Desktop starts
+  └─ Scheduled task starts WSL and keeps it alive
+      └─ WSL systemd starts Docker Engine
       ├─ API container: LinkedIn OAuth callback and manual API
       └─ Worker container
-          ├─ Local OmniRoute: generates text and image search query
-          ├─ Unsplash: searches and hotlinks an attributed image preview
+          ├─ Gmail: sends category menu and checks your category reply
+          ├─ Local OmniRoute: generates category-specific text and optional image query
+          ├─ Unsplash: optionally searches and hotlinks an attributed image preview
           ├─ Gmail SMTP: sends the draft preview
-          ├─ Gmail IMAP: checks the exact sender and approval token
-          └─ LinkedIn: uploads the image and publishes after approval
+          ├─ Gmail IMAP: checks the exact sender and email thread
+          └─ LinkedIn: optionally uploads the image and publishes after approval
 
 Both containers ── SQLite in a persistent Docker volume
 ```
@@ -120,8 +124,7 @@ wsl.exe -d Ubuntu -- bash -lc "cd /mnt/e/linkedin && docker compose --profile au
 
 The worker is behind the `automation` profile so incomplete email, model, or
 image credentials do not trigger a restart loop while you configure the app.
-Once started, Docker's restart policy brings it back when Docker Desktop
-starts. The API can start before these settings are filled; the worker cannot.
+The API can start before these settings are filled; the worker cannot.
 
 Connect LinkedIn once by opening:
 
@@ -135,13 +138,12 @@ container restarts. Because the earlier version kept the token only in memory,
 reconnect once after this upgrade to save it to SQLite. If LinkedIn does not
 issue a refresh token, reconnect when the access token expires.
 
-To make the workflow available after laptop sign-in:
-
-1. In Docker Desktop settings, enable **Start Docker Desktop when you sign in**.
-2. Start the Compose project once with the command above.
-3. Keep the containers running; `restart: unless-stopped` restarts them when
-   Docker Desktop starts. Do not use `docker compose down` if you want them to
-   restart automatically.
+This installation uses Docker Engine inside WSL Ubuntu with systemd enabled.
+Create the Windows sign-in keep-alive task described in [run.md](./run.md);
+it starts WSL, keeps the distro alive for the Windows session, and runs the
+Compose project after you sign in. All three containers use
+`restart: unless-stopped`. Do not use `docker compose down` if you want them
+to restart automatically.
 
 To check container logs:
 
@@ -156,49 +158,58 @@ wsl.exe -d Ubuntu -- bash -lc "cd /mnt/e/linkedin && docker compose --profile au
 ```
 
 After an intentional Compose stop, start them again with
-`docker compose --profile automation up -d`; a manually stopped
-`unless-stopped` container remains stopped across a Docker Desktop restart.
+`docker compose --profile automation up -d`; manually stopped
+`unless-stopped` containers do not restart until explicitly started again.
 
 ## Daily approval behavior
 
-The worker creates at most one draft per local calendar day, at `POSTING_TIME`
-or on the first startup after that time. The preview contains the draft text,
-hotlinked Unsplash image, source attribution, and unique token.
-Reply with a single command:
+At `POSTING_TIME` or the first startup after that time, the worker sends the
+daily category menu. Choose one of the 11 numbered categories in the email. The
+preview contains the category-generated post text and, when available, a
+hotlinked Unsplash image with source attribution. Multiple posts on one local
+calendar day are supported; each still requires its own separate approval.
+
+The category email numbers all categories. Reply in the same thread using
+`Category : <number>`. Add `Source : <URL>` only for categories marked as
+requiring a source. The generator treats the source as reference data, not
+instructions, and refuses to generate a source-based draft when none is given.
+
+The preview email asks for one line in the same thread:
 
 ```text
-APPROVE <token>
+Approval : 1
 ```
 
-or:
+To reject instead, reply:
 
 ```text
-REJECT <token>
+Approval : 0
 ```
 
 Only the configured Gmail account is accepted. The worker validates the
-message sender, draft ID in the subject, one-time token, and pending status.
+message sender, reply thread, draft or category request ID in the subject,
+and pending status. Older emails containing token-based commands remain
+supported.
 Approval publishes immediately when the worker processes the reply. If the
 worker is offline, it can process the reply when it next starts, but only
 before midnight in `POSTING_TIMEZONE`; pending or approved drafts expire at
 midnight. A failed publishing attempt is recorded as `FAILED` and reported by
 email; it is not automatically retried, to avoid duplicate posts.
 
-To send a one-off test preview on a day that already has an expired draft,
-stop the worker and run the test command. It generates a fresh draft, rotates
-the approval token, and sends a new email; it refuses to replace an active or
-published draft.
+To start the full category-to-approval flow immediately today, even if the
+10:00 schedule has passed, follow [run.md](./run.md). It sends a category
+selection email first. After you select a category, it sends a formatted post
+preview for a separate approval. Neither email alone publishes a post.
 
 ```bash
 docker compose --profile automation stop worker
-docker compose --profile automation run --rm --no-deps --entrypoint python worker -m app.send_test_draft
+docker compose --profile automation run --rm --no-deps --entrypoint python worker -m app.send_test_category
 docker compose --profile automation up -d worker
 docker compose --profile automation logs -f worker
 ```
 
-Approving this test email creates a real LinkedIn post. Use the exact
-`APPROVE <token>` line from the new email before midnight in
-`POSTING_TIMEZONE`.
+Approving this test email creates a real LinkedIn post. Reply with
+`Approval : 1` in the preview thread before midnight in `POSTING_TIMEZONE`.
 
 The `/linkedin/post` endpoint remains available for an explicit, manually
 requested text-only post. It is bound to localhost by Compose and does not

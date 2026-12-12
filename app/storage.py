@@ -12,6 +12,33 @@ from cryptography.fernet import Fernet
 
 from app.config import APP_SECRET_KEY, DATABASE_PATH, LOCAL_TIMEZONE
 
+_POST_DRAFTS_TABLE = """
+CREATE TABLE post_drafts (
+    id TEXT PRIMARY KEY,
+    posting_date TEXT NOT NULL,
+    scheduled_at TEXT NOT NULL,
+    topic TEXT NOT NULL,
+    content TEXT NOT NULL,
+    image_url TEXT NOT NULL,
+    image_download_location TEXT NOT NULL DEFAULT '',
+    image_data BLOB NOT NULL,
+    image_mime TEXT NOT NULL,
+    image_credit TEXT NOT NULL,
+    photographer_name TEXT NOT NULL DEFAULT '',
+    photographer_url TEXT NOT NULL DEFAULT '',
+    photo_page_url TEXT NOT NULL DEFAULT '',
+    image_alt_text TEXT NOT NULL DEFAULT '',
+    approval_token_encrypted BLOB NOT NULL,
+    approval_token_hash TEXT NOT NULL,
+    status TEXT NOT NULL,
+    email_sent_at TEXT,
+    linkedin_post_id TEXT,
+    error TEXT,
+    created_at TEXT NOT NULL,
+    published_at TEXT
+)
+"""
+
 
 @contextmanager
 def _connection() -> Generator[sqlite3.Connection, None, None]:
@@ -57,37 +84,31 @@ def initialize_database() -> None:
                 updated_at TEXT NOT NULL
             );
 
-            CREATE TABLE IF NOT EXISTS post_drafts (
-                id TEXT PRIMARY KEY,
-                posting_date TEXT NOT NULL UNIQUE,
-                scheduled_at TEXT NOT NULL,
-                topic TEXT NOT NULL,
-                content TEXT NOT NULL,
-                image_url TEXT NOT NULL,
-                image_download_location TEXT NOT NULL DEFAULT '',
-                image_data BLOB NOT NULL,
-                image_mime TEXT NOT NULL,
-                image_credit TEXT NOT NULL,
-                photographer_name TEXT NOT NULL DEFAULT '',
-                photographer_url TEXT NOT NULL DEFAULT '',
-                photo_page_url TEXT NOT NULL DEFAULT '',
-                image_alt_text TEXT NOT NULL DEFAULT '',
-                approval_token_encrypted BLOB NOT NULL,
-                approval_token_hash TEXT NOT NULL,
-                status TEXT NOT NULL,
-                email_sent_at TEXT,
-                linkedin_post_id TEXT,
-                error TEXT,
-                created_at TEXT NOT NULL,
-                published_at TEXT
-            );
-
             CREATE TABLE IF NOT EXISTS processed_approval_messages (
                 message_id TEXT PRIMARY KEY,
                 processed_at TEXT NOT NULL
             );
+
+            CREATE TABLE IF NOT EXISTS category_requests (
+                id TEXT PRIMARY KEY,
+                posting_date TEXT NOT NULL UNIQUE,
+                category_token_encrypted BLOB NOT NULL,
+                category_token_hash TEXT NOT NULL,
+                status TEXT NOT NULL,
+                category TEXT,
+                source TEXT NOT NULL DEFAULT '',
+                draft_id TEXT,
+                error TEXT,
+                created_at TEXT NOT NULL,
+                email_sent_at TEXT
+            );
             """
         )
+        if not connection.execute(
+            "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'post_drafts'"
+        ).fetchone():
+            connection.execute(_POST_DRAFTS_TABLE)
+
         columns = {
             row["name"]
             for row in connection.execute("PRAGMA table_info(post_drafts)")
@@ -104,6 +125,198 @@ def initialize_database() -> None:
                 connection.execute(
                     f"ALTER TABLE post_drafts ADD COLUMN {column} {definition}"
                 )
+        _migrate_multiple_daily_drafts(connection)
+        connection.execute(
+            """
+            CREATE INDEX IF NOT EXISTS post_drafts_status_date_idx
+            ON post_drafts(status, posting_date)
+            """
+        )
+
+
+def _migrate_multiple_daily_drafts(connection: sqlite3.Connection) -> None:
+    indices = list(connection.execute("PRAGMA index_list(post_drafts)"))
+    for index in indices:
+        if not index["unique"]:
+            continue
+        columns = [
+            row["name"]
+            for row in list(connection.execute(
+                f"PRAGMA index_info({index['name']})"
+            ))
+        ]
+        if columns == ["posting_date"]:
+            connection.execute("ALTER TABLE post_drafts RENAME TO post_drafts_old")
+            connection.execute(_POST_DRAFTS_TABLE)
+            connection.execute(
+                """
+                INSERT INTO post_drafts (
+                    id, posting_date, scheduled_at, topic, content, image_url,
+                    image_download_location, image_data, image_mime, image_credit,
+                    photographer_name, photographer_url, photo_page_url,
+                    image_alt_text, approval_token_encrypted,
+                    approval_token_hash, status, email_sent_at, linkedin_post_id,
+                    error, created_at, published_at
+                )
+                SELECT id, posting_date, scheduled_at, topic, content, image_url,
+                    image_download_location, image_data, image_mime, image_credit,
+                    photographer_name, photographer_url, photo_page_url,
+                    image_alt_text, approval_token_encrypted,
+                    approval_token_hash, status, email_sent_at, linkedin_post_id,
+                    error, created_at, published_at
+                FROM post_drafts_old
+                """
+            )
+            connection.execute("DROP TABLE post_drafts_old")
+            return
+
+
+def create_category_request(posting_date: str) -> tuple[dict[str, Any], str] | None:
+    token = secrets.token_urlsafe(24)
+    request_id = secrets.token_urlsafe(12)
+    cipher = _cipher()
+    now = datetime.now(timezone.utc).isoformat()
+    with _connection() as connection:
+        cursor = connection.execute(
+            """
+            INSERT OR IGNORE INTO category_requests (
+                id, posting_date, category_token_encrypted,
+                category_token_hash, status, created_at
+            ) VALUES (?, ?, ?, ?, 'AWAITING_CATEGORY', ?)
+            """,
+            (
+                request_id,
+                posting_date,
+                cipher.encrypt(token.encode("utf-8")),
+                _approval_hash(token),
+                now,
+            ),
+        )
+        if cursor.rowcount == 0:
+            return None
+    request = get_category_request(request_id)
+    if request is None:
+        raise RuntimeError("Inserted category request could not be read back")
+    return request, token
+
+
+def get_category_request(request_id: str) -> dict[str, Any] | None:
+    with _connection() as connection:
+        row = connection.execute(
+            "SELECT * FROM category_requests WHERE id = ?",
+            (request_id,),
+        ).fetchone()
+    return dict(row) if row else None
+
+
+def get_category_request_for_date(posting_date: str) -> dict[str, Any] | None:
+    with _connection() as connection:
+        row = connection.execute(
+            "SELECT * FROM category_requests WHERE posting_date = ?",
+            (posting_date,),
+        ).fetchone()
+    return dict(row) if row else None
+
+
+def pending_category_emails() -> list[dict[str, Any]]:
+    with _connection() as connection:
+        rows = connection.execute(
+            """
+            SELECT * FROM category_requests
+            WHERE status = 'AWAITING_CATEGORY' AND email_sent_at IS NULL
+            """
+        ).fetchall()
+    return [dict(row) for row in rows]
+
+
+def mark_category_email_sent(request_id: str) -> None:
+    with _connection() as connection:
+        connection.execute(
+            """
+            UPDATE category_requests SET email_sent_at = ?
+            WHERE id = ? AND status = 'AWAITING_CATEGORY'
+            """,
+            (datetime.now(timezone.utc).isoformat(), request_id),
+        )
+
+
+def apply_category_selection(
+    request_id: str,
+    token: str | None,
+    category: str,
+    source: str,
+    now: datetime | None = None,
+) -> bool:
+    local_today = (now or datetime.now(LOCAL_TIMEZONE)).astimezone(
+        LOCAL_TIMEZONE
+    ).date().isoformat()
+    with _connection() as connection:
+        row = connection.execute(
+            """
+            SELECT posting_date, category_token_hash, status
+            FROM category_requests WHERE id = ?
+            """,
+            (request_id,),
+        ).fetchone()
+        if row is None or row["status"] != "AWAITING_CATEGORY":
+            return False
+        if row["posting_date"] < local_today:
+            connection.execute(
+                "UPDATE category_requests SET status = 'EXPIRED' WHERE id = ?",
+                (request_id,),
+            )
+            return False
+        if token is not None and not hmac.compare_digest(
+            row["category_token_hash"], _approval_hash(token)
+        ):
+            return False
+        cursor = connection.execute(
+            """
+            UPDATE category_requests
+            SET category = ?, source = ?, status = 'CATEGORY_SELECTED'
+            WHERE id = ? AND status = 'AWAITING_CATEGORY'
+            """,
+            (category, source, request_id),
+        )
+        return cursor.rowcount == 1
+
+
+def selected_category_requests() -> list[dict[str, Any]]:
+    with _connection() as connection:
+        rows = connection.execute(
+            """
+            SELECT * FROM category_requests
+            WHERE status = 'CATEGORY_SELECTED'
+            ORDER BY created_at
+            """
+        ).fetchall()
+    return [dict(row) for row in rows]
+
+
+def mark_category_request_failed(request_id: str, error: str) -> None:
+    with _connection() as connection:
+        connection.execute(
+            """
+            UPDATE category_requests SET status = 'FAILED', error = ?
+            WHERE id = ? AND status = 'CATEGORY_SELECTED'
+            """,
+            (error[:2000], request_id),
+        )
+
+
+def retry_failed_category_request(request_id: str) -> bool:
+    local_today = datetime.now(LOCAL_TIMEZONE).date().isoformat()
+    with _connection() as connection:
+        cursor = connection.execute(
+            """
+            UPDATE category_requests
+            SET status = 'CATEGORY_SELECTED', error = NULL
+            WHERE id = ? AND posting_date = ? AND status = 'FAILED'
+                AND draft_id IS NULL AND category IS NOT NULL
+            """,
+            (request_id, local_today),
+        )
+        return cursor.rowcount == 1
 
 
 def is_approval_message_processed(message_id: str) -> bool:
@@ -221,71 +434,85 @@ def create_draft(
     photo_page_url: str = "",
     image_alt_text: str = "",
     reissue_expired: bool = False,
+    category_request_id: str | None = None,
 ) -> tuple[dict[str, Any], str] | None:
     token = secrets.token_urlsafe(24)
     draft_id = secrets.token_urlsafe(12)
     cipher = _cipher()
     now = datetime.now(timezone.utc).isoformat()
+    values = (
+        posting_date,
+        scheduled_at.astimezone(timezone.utc).isoformat(),
+        topic,
+        content,
+        image_url,
+        image_download_location,
+        sqlite3.Binary(image_data),
+        image_mime,
+        image_credit,
+        photographer_name,
+        photographer_url,
+        photo_page_url,
+        image_alt_text,
+        cipher.encrypt(token.encode("utf-8")),
+        _approval_hash(token),
+        now,
+    )
 
     with _connection() as connection:
-        cursor = connection.execute(
-            """
-            INSERT INTO post_drafts (
-                id, posting_date, scheduled_at, topic, content, image_url,
-                image_download_location, image_data, image_mime, image_credit,
-                photographer_name, photographer_url, photo_page_url,
-                image_alt_text,
-                approval_token_encrypted, approval_token_hash, status,
-                created_at
-            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'PENDING_APPROVAL', ?)
-            ON CONFLICT(posting_date) DO UPDATE SET
-                scheduled_at = excluded.scheduled_at,
-                topic = excluded.topic,
-                content = excluded.content,
-                image_url = excluded.image_url,
-                image_download_location = excluded.image_download_location,
-                image_data = excluded.image_data,
-                image_mime = excluded.image_mime,
-                image_credit = excluded.image_credit,
-                photographer_name = excluded.photographer_name,
-                photographer_url = excluded.photographer_url,
-                photo_page_url = excluded.photo_page_url,
-                image_alt_text = excluded.image_alt_text,
-                approval_token_encrypted = excluded.approval_token_encrypted,
-                approval_token_hash = excluded.approval_token_hash,
-                status = 'PENDING_APPROVAL',
-                email_sent_at = NULL,
-                linkedin_post_id = NULL,
-                error = NULL,
-                created_at = excluded.created_at,
-                published_at = NULL
-            WHERE ? AND post_drafts.status = 'EXPIRED'
-            """,
-            (
-                draft_id,
-                posting_date,
-                scheduled_at.astimezone(timezone.utc).isoformat(),
-                topic,
-                content,
-                image_url,
-                image_download_location,
-                sqlite3.Binary(image_data),
-                image_mime,
-                image_credit,
-                photographer_name,
-                photographer_url,
-                photo_page_url,
-                image_alt_text,
-                cipher.encrypt(token.encode("utf-8")),
-                _approval_hash(token),
-                now,
-                int(reissue_expired),
-            ),
-        )
-        if cursor.rowcount == 0:
-            return None
+        if reissue_expired:
+            previous = connection.execute(
+                """
+                SELECT id, status FROM post_drafts
+                WHERE posting_date = ? ORDER BY created_at DESC LIMIT 1
+                """,
+                (posting_date,),
+            ).fetchone()
+            if previous is None or previous["status"] != "EXPIRED":
+                return None
+            draft_id = str(previous["id"])
+            connection.execute(
+                """
+                UPDATE post_drafts SET
+                    posting_date = ?, scheduled_at = ?, topic = ?, content = ?,
+                    image_url = ?, image_download_location = ?, image_data = ?,
+                    image_mime = ?, image_credit = ?, photographer_name = ?,
+                    photographer_url = ?, photo_page_url = ?, image_alt_text = ?,
+                    approval_token_encrypted = ?, approval_token_hash = ?,
+                    status = 'PENDING_APPROVAL', email_sent_at = NULL,
+                    linkedin_post_id = NULL, error = NULL, created_at = ?,
+                    published_at = NULL
+                WHERE id = ? AND status = 'EXPIRED'
+                """,
+                (*values, draft_id),
+            )
+        else:
+            connection.execute(
+                """
+                INSERT INTO post_drafts (
+                    id, posting_date, scheduled_at, topic, content, image_url,
+                    image_download_location, image_data, image_mime, image_credit,
+                    photographer_name, photographer_url, photo_page_url,
+                    image_alt_text, approval_token_encrypted,
+                    approval_token_hash, status, created_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?,
+                    'PENDING_APPROVAL', ?)
+                """,
+                (draft_id, *values),
+            )
+        if category_request_id:
+            cursor = connection.execute(
+                """
+                UPDATE category_requests
+                SET status = 'DRAFT_CREATED', draft_id = ?, error = NULL
+                WHERE id = ? AND status = 'CATEGORY_SELECTED'
+                """,
+                (draft_id, category_request_id),
+            )
+            if cursor.rowcount != 1:
+                raise RuntimeError("Category request was not awaiting draft creation")
 
-    draft = get_draft_for_date(posting_date)
+    draft = get_draft(draft_id)
     if draft is None:
         raise RuntimeError("Inserted draft could not be read back from SQLite")
     return draft, token
@@ -302,7 +529,10 @@ def get_draft(draft_id: str) -> dict[str, Any] | None:
 def get_draft_for_date(posting_date: str) -> dict[str, Any] | None:
     with _connection() as connection:
         row = connection.execute(
-            "SELECT * FROM post_drafts WHERE posting_date = ?",
+            """
+            SELECT * FROM post_drafts WHERE posting_date = ?
+            ORDER BY created_at DESC LIMIT 1
+            """,
             (posting_date,),
         ).fetchone()
     return dict(row) if row else None
@@ -316,13 +546,7 @@ def pending_email_drafts() -> list[dict[str, Any]]:
             WHERE status = 'PENDING_APPROVAL' AND email_sent_at IS NULL
             """
         ).fetchall()
-    drafts = [dict(row) for row in rows]
-    cipher = _cipher()
-    for draft in drafts:
-        draft["approval_token"] = cipher.decrypt(
-            draft["approval_token_encrypted"]
-        ).decode("utf-8")
-    return drafts
+    return [dict(row) for row in rows]
 
 
 def mark_email_sent(draft_id: str) -> None:
@@ -338,7 +562,7 @@ def mark_email_sent(draft_id: str) -> None:
 
 def apply_approval(
     draft_id: str,
-    token: str,
+    token: str | None,
     approve: bool,
     now: datetime | None = None,
 ) -> bool:
@@ -361,7 +585,9 @@ def apply_approval(
                 (draft_id,),
             )
             return False
-        if not hmac.compare_digest(row["approval_token_hash"], _approval_hash(token)):
+        if token is not None and not hmac.compare_digest(
+            row["approval_token_hash"], _approval_hash(token)
+        ):
             return False
         status = "APPROVED" if approve else "REJECTED"
         cursor = connection.execute(
@@ -385,7 +611,16 @@ def expire_unpublished_drafts(now: datetime) -> int:
             """,
             (local_today,),
         )
-        return cursor.rowcount
+        expired_drafts = cursor.rowcount
+        connection.execute(
+            """
+            UPDATE category_requests SET status = 'EXPIRED'
+            WHERE status IN ('AWAITING_CATEGORY', 'CATEGORY_SELECTED')
+                AND posting_date < ?
+            """,
+            (local_today,),
+        )
+        return expired_drafts
 
 
 def claim_approved_drafts(now: datetime) -> list[dict[str, Any]]:

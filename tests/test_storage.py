@@ -52,6 +52,14 @@ class StorageTests(unittest.TestCase):
         self.assertEqual(storage.get_draft(draft["id"])["status"], "APPROVED")
         self.assertFalse(storage.apply_approval(draft["id"], token, False))
 
+    def test_threaded_approval_can_be_applied_without_a_body_token(self) -> None:
+        created = self.create_draft(datetime.now(timezone.utc) + timedelta(hours=1))
+        self.assertIsNotNone(created)
+        draft, _ = created
+
+        self.assertTrue(storage.apply_approval(draft["id"], None, True))
+        self.assertEqual(storage.get_draft(draft["id"])["status"], "APPROVED")
+
     def test_approval_after_daily_time_publishes_immediately(self) -> None:
         today = datetime.now(LOCAL_TIMEZONE).date()
         posting_date = today.isoformat()
@@ -190,6 +198,85 @@ class StorageTests(unittest.TestCase):
 
         self.assertTrue(storage.is_approval_message_processed(message_id))
 
+    def test_category_selection_requires_token_and_moves_to_selected(self) -> None:
+        posting_date = datetime.now(LOCAL_TIMEZONE).date().isoformat()
+        created = storage.create_category_request(posting_date)
+        self.assertIsNotNone(created)
+        request, token = created
+
+        self.assertFalse(
+            storage.apply_category_selection(
+                request["id"],
+                "wrong-token",
+                "sql",
+                "",
+            )
+        )
+        self.assertTrue(
+            storage.apply_category_selection(
+                request["id"],
+                token,
+                "sql",
+                "",
+            )
+        )
+        self.assertEqual(
+            storage.selected_category_requests()[0]["category"],
+            "sql",
+        )
+
+    def test_category_selection_can_be_applied_without_a_body_token(self) -> None:
+        posting_date = datetime.now(LOCAL_TIMEZONE).date().isoformat()
+        created = storage.create_category_request(posting_date)
+        self.assertIsNotNone(created)
+        request, _ = created
+
+        self.assertTrue(
+            storage.apply_category_selection(
+                request["id"],
+                None,
+                "banking_ai",
+                "",
+            )
+        )
+        self.assertEqual(
+            storage.selected_category_requests()[0]["category"],
+            "banking_ai",
+        )
+
+    def test_failed_category_retry_is_limited_to_today_without_a_draft(self) -> None:
+        posting_date = datetime.now(LOCAL_TIMEZONE).date().isoformat()
+        created = storage.create_category_request(posting_date)
+        self.assertIsNotNone(created)
+        request, token = created
+        self.assertTrue(
+            storage.apply_category_selection(
+                request["id"],
+                token,
+                "banking_ai",
+                "",
+            )
+        )
+        storage.mark_category_request_failed(request["id"], "temporary failure")
+
+        self.assertTrue(storage.retry_failed_category_request(request["id"]))
+        self.assertEqual(
+            storage.selected_category_requests()[0]["id"],
+            request["id"],
+        )
+        self.assertFalse(storage.retry_failed_category_request(request["id"]))
+
+    def test_multiple_drafts_can_be_created_for_one_day(self) -> None:
+        posting_date = datetime.now(LOCAL_TIMEZONE).date().isoformat()
+        scheduled_at = datetime.now(LOCAL_TIMEZONE)
+
+        first = self.create_draft(scheduled_at, posting_date)
+        second = self.create_draft(scheduled_at, posting_date)
+
+        self.assertIsNotNone(first)
+        self.assertIsNotNone(second)
+        self.assertNotEqual(first[0]["id"], second[0]["id"])
+
     def test_existing_draft_table_gets_unsplash_metadata_columns(self) -> None:
         temporary_directory = tempfile.TemporaryDirectory()
         self.addCleanup(temporary_directory.cleanup)
@@ -225,6 +312,27 @@ class StorageTests(unittest.TestCase):
                 connection.close()
 
             storage.initialize_database()
+
+            posting_date = datetime.now(LOCAL_TIMEZONE).date().isoformat()
+            scheduled_at = datetime.now(LOCAL_TIMEZONE)
+            first = storage.create_draft(
+                posting_date=posting_date,
+                scheduled_at=scheduled_at,
+                topic="First",
+                content="First post",
+                image_url="https://example.test/first.jpg",
+                image_credit="Credit",
+            )
+            second = storage.create_draft(
+                posting_date=posting_date,
+                scheduled_at=scheduled_at,
+                topic="Second",
+                content="Second post",
+                image_url="https://example.test/second.jpg",
+                image_credit="Credit",
+            )
+            self.assertIsNotNone(first)
+            self.assertIsNotNone(second)
 
             connection = sqlite3.connect(database_path)
             try:

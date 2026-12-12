@@ -5,7 +5,7 @@ from datetime import datetime
 
 from dotenv import load_dotenv
 
-from app.claude_client import generate_draft
+from app.draft_generator import generate_draft
 from app.config import (
     LOCAL_TIMEZONE,
     POSTING_HOUR,
@@ -13,21 +13,35 @@ from app.config import (
     WORKER_POLL_SECONDS,
     required_setting,
 )
-from app.email_service import read_approval_replies, send_approval_email
+from app.email_service import (
+    CATEGORY_LABELS,
+    read_approval_replies,
+    send_approval_email,
+    send_category_email,
+    send_category_source_reminder,
+    send_status_email,
+)
 from app.image_client import download_image_for_post, find_image
 from app.linkedin_client import create_post
+from app.prompts import CATEGORIES
 from app.storage import (
+    apply_category_selection,
     apply_approval,
     claim_approved_drafts,
+    create_category_request,
     create_draft,
     expire_unpublished_drafts,
-    get_draft_for_date,
+    get_category_request_for_date,
     initialize_database,
+    mark_category_email_sent,
+    mark_category_request_failed,
     mark_approval_message_processed,
     mark_email_sent,
     mark_failed,
     mark_published,
+    pending_category_emails,
     pending_email_drafts,
+    selected_category_requests,
 )
 
 load_dotenv()
@@ -54,6 +68,46 @@ async def process_approval_replies() -> None:
         if reply.sender.lower() != approver:
             logger.warning("Ignoring approval reply from unapproved sender")
             continue
+        if reply.is_category_selection:
+            category_spec = CATEGORIES.get(reply.category)
+            if category_spec is None:
+                await asyncio.to_thread(
+                    send_status_email,
+                    "[DailyPublisher] Unknown category",
+                    "That category was not recognized. Reply to the category "
+                    "email using one of the listed category slugs.",
+                )
+                mark_approval_message_processed(reply.message_id)
+                continue
+            if category_spec["needs_source"] and not reply.source.strip():
+                await asyncio.to_thread(
+                    send_category_source_reminder,
+                    reply.category,
+                    reply.draft_id,
+                )
+                mark_approval_message_processed(reply.message_id)
+                continue
+            selected = apply_category_selection(
+                reply.draft_id,
+                reply.token,
+                reply.category,
+                reply.source,
+            )
+            mark_approval_message_processed(reply.message_id)
+            if selected:
+                logger.info(
+                    "Category %s selected for request %s",
+                    reply.category,
+                    reply.draft_id,
+                )
+            else:
+                logger.warning(
+                    "Ignoring invalid, expired, or already processed category "
+                    "selection for request %s",
+                    reply.draft_id,
+                )
+            continue
+
         applied = apply_approval(
             reply.draft_id,
             reply.token,
@@ -85,7 +139,6 @@ async def deliver_pending_approval_emails() -> None:
             await asyncio.to_thread(
                 send_approval_email,
                 draft,
-                draft["approval_token"],
             )
         except Exception:
             logger.exception("Could not send approval email for draft %s", draft["id"])
@@ -94,51 +147,120 @@ async def deliver_pending_approval_emails() -> None:
         logger.info("Approval email sent for draft %s", draft["id"])
 
 
-async def create_todays_draft(now: datetime, *, force: bool = False) -> None:
+async def deliver_pending_category_emails() -> None:
+    for request in pending_category_emails():
+        try:
+            await asyncio.to_thread(
+                send_category_email,
+                request,
+            )
+        except Exception:
+            logger.exception(
+                "Could not send category email for request %s",
+                request["id"],
+            )
+            continue
+        mark_category_email_sent(str(request["id"]))
+        logger.info("Category email sent for request %s", request["id"])
+
+
+async def create_category_request_for_today(now: datetime) -> None:
     scheduled_at = _posting_time(now)
-    if not force and now < scheduled_at:
+    if now < scheduled_at:
         return
-
     posting_date = now.date().isoformat()
-    existing = get_draft_for_date(posting_date)
-    if existing and not (force and existing["status"] == "EXPIRED"):
+    if get_category_request_for_date(posting_date):
         return
-
-    generated = await generate_draft(posting_date)
-    image = await find_image(generated.image_search_query)
-    created = create_draft(
-        posting_date=posting_date,
-        scheduled_at=scheduled_at,
-        topic=generated.topic,
-        content=generated.post_text,
-        image_url=image.url,
-        image_download_location=image.download_location,
-        image_data=b"",
-        image_mime="",
-        image_credit=image.credit,
-        photographer_name=image.photographer_name,
-        photographer_url=image.photographer_url,
-        photo_page_url=image.photo_page_url,
-        image_alt_text=image.alt_text,
-        reissue_expired=force,
-    )
+    created = create_category_request(posting_date)
     if created:
-        logger.info("Created approval draft %s for %s", created[0]["id"], posting_date)
+        logger.info(
+            "Created category selection request %s for %s",
+            created[0]["id"],
+            posting_date,
+        )
+
+
+async def create_selected_category_drafts() -> None:
+    for request in selected_category_requests():
+        category = str(request["category"])
+        try:
+            generated = await generate_draft(
+                str(request["posting_date"]),
+                category,
+                str(request["source"]),
+            )
+            image = None
+            if (
+                generated.image_search_query
+                and generated.image_search_query.strip()
+            ):
+                image = await find_image(generated.image_search_query)
+            created = create_draft(
+                posting_date=str(request["posting_date"]),
+                scheduled_at=_posting_time(
+                    datetime.fromisoformat(
+                        str(request["posting_date"])
+                    ).replace(tzinfo=LOCAL_TIMEZONE)
+                ),
+                topic=generated.topic,
+                content=generated.post_text,
+                image_url=image.url if image else "",
+                image_download_location=(
+                    image.download_location if image else ""
+                ),
+                image_data=b"",
+                image_mime="",
+                image_credit=image.credit if image else "",
+                photographer_name=image.photographer_name if image else "",
+                photographer_url=image.photographer_url if image else "",
+                photo_page_url=image.photo_page_url if image else "",
+                image_alt_text=image.alt_text if image else "",
+                category_request_id=str(request["id"]),
+            )
+            if not created:
+                raise RuntimeError("The category draft could not be saved")
+        except Exception as error:
+            mark_category_request_failed(str(request["id"]), str(error))
+            logger.exception(
+                "Could not generate draft for category request %s",
+                request["id"],
+            )
+            try:
+                await asyncio.to_thread(
+                    send_status_email,
+                    "[DailyPublisher] Could not generate category draft",
+                    (
+                        f"DailyPublisher could not create the "
+                        f"{CATEGORY_LABELS.get(category, category)} draft.\n\n"
+                        "No LinkedIn post was published. Check the worker logs "
+                        "and start a new category workflow when ready."
+                    ),
+                )
+            except Exception:
+                logger.exception(
+                    "Could not send generation failure email for request %s",
+                    request["id"],
+                )
+            continue
+        logger.info(
+            "Created approval draft %s for category %s",
+            created[0]["id"],
+            category,
+        )
 
 
 async def publish_approved_drafts(now: datetime) -> None:
     for draft in claim_approved_drafts(now):
         try:
-            image_data = bytes(draft["image_data"])
-            image_mime = str(draft["image_mime"])
-            if not image_data:
+            image_data = bytes(draft["image_data"]) or None
+            image_mime = str(draft["image_mime"]) if image_data else None
+            if image_data is None and draft["image_download_location"]:
                 image_data, image_mime = await download_image_for_post(
                     str(draft["image_download_location"])
                 )
-            post_text = (
-                f"{str(draft['content']).rstrip()}\n\n"
-                f"{draft['image_credit']}"
-            )
+            post_text = str(draft["content"]).rstrip()
+            if draft["image_credit"]:
+                post_text += f"\n\n{draft['image_credit']}"
             if len(post_text) > 3000:
                 raise RuntimeError(
                     "Draft plus Unsplash attribution exceeds LinkedIn's "
@@ -221,7 +343,9 @@ async def run_once() -> None:
     await process_approval_replies()
     expire_unpublished_drafts(now)
     await publish_approved_drafts(now)
-    await create_todays_draft(now)
+    await create_category_request_for_today(now)
+    await create_selected_category_drafts()
+    await deliver_pending_category_emails()
     await deliver_pending_approval_emails()
 
 
