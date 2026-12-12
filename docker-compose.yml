@@ -1,0 +1,38 @@
+services:
+  api:
+    build: .
+    env_file:
+      - .env
+    environment:
+      DATABASE_PATH: /app/data/dailypublisher.sqlite3
+    ports:
+      - "127.0.0.1:8000:8000"
+    volumes:
+      - daily_publisher_data:/app/data
+    networks:
+      - omniroute
+    restart: unless-stopped
+
+  worker:
+    build: .
+    profiles:
+      - automation
+    command: ["python", "-m", "app.worker"]
+    env_file:
+      - .env
+    environment:
+      DATABASE_PATH: /app/data/dailypublisher.sqlite3
+      CLAUDE_BASE_URL: ${CLAUDE_BASE_URL:-http://omniroute:20128}
+    volumes:
+      - daily_publisher_data:/app/data
+    networks:
+      - omniroute
+    restart: unless-stopped
+
+volumes:
+  daily_publisher_data:
+
+networks:
+  omniroute:
+    name: linkedin-automation
+    external: true
